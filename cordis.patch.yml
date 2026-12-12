@@ -1,0 +1,22 @@
+# dsh-active-workspace-pin 的 patch 行。
+#
+# 注意（踩过的坑）：profile 里同名条目的 patch 行会**整体替换** entry 的 config，
+# loader 是直接赋值、不做深合并。所以这里的 config 必须列全量，
+# 你在 profile 里覆盖时也必须把需要的键一次写全，漏掉的键会回落插件内的 DEFAULTS。
+- insert:
+    - id: dsh-active-workspace-pin
+      name: dsh-active-workspace-pin
+      config:
+        pinOnTurnStart: true
+        pinOnTurnEnd: true
+        settleMs: 120
+        pinOnStartup: true
+        startupScanDelaysMs: [1500, 4000, 10000]
+        skipDelegated: true
+        pollFallback: true
+        pollMs: 800
+        cooldownMs: 2500
+        sameWorkspaceCooldownMs: 8000
+        maxLogBytes: 2097152
+        log: true
+        debug: false

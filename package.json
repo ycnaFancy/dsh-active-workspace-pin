@@ -1,0 +1,34 @@
+{
+  "name": "dsh-active-workspace-pin",
+  "version": "0.3.0",
+  "description": "把正在进行的工作区自动置顶：一轮开始、一轮跑完、或刚重启时，其所在工作区排到侧栏最前面",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "workspace",
+    "sidebar",
+    "pin"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "main": "./host/index.js",
+  "exports": {
+    ".": "./host/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "host",
+    "cordis.patch.yml",
+    "README.md",
+    "package.json"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
