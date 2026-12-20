@@ -33,7 +33,7 @@ export const name = 'dsh-active-workspace-pin'
 
 export const inject = []
 
-export const VERSION = '0.3.0'
+export const VERSION = '0.3.1'
 
 /** 所有排障标记都写在这个目录（宿主日志只在崩溃时落盘，自己留痕才看得见）。 */
 function logsDir() {
@@ -524,7 +524,7 @@ export function apply(ctx, config) {
   // ── 兜底轮询：不依赖事件总线，直接看会话日志的最新事件 ──────────────
   //   session/event 的派发带 Context.filter 过滤，跨 isolate 订阅有可能收不到；
   //   这里每 POLL_MS 扫一遍 sessions，用游标记住每个会话「已经消费到第几条事件」，
-  //   每个 tick 只取新增那一段（snapshotEvents(from) 就是 log.slice(from)，没有新增
+  //   每个 tick 只取新增那一段（readEvents(from) 只读 [from, seq)，没有新增
   //   时返回空数组）。绝不再每个 tick 对每个会话做一次全量拷贝。
   const POLL_MS = cfg.pollMs
   let debugLeft = 3
@@ -538,13 +538,20 @@ export function apply(ctx, config) {
     return typeof seq === 'number' && Number.isFinite(seq) && seq >= 0 ? seq : null
   }
 
-  /** 取 from（含）之后的新事件。返回空数组表示没有新增。 */
-  function eventsSince(session, from) {
+  /**
+   * 取 from（含）之后的新事件。返回空数组表示没有新增。
+   * DSH 0.3.0-rc.4 起 Session.readEvents(from) 是正式接口并返回 Promise；
+   * 旧内核的同步 snapshotEvents 已标记 @deprecated（新调用被禁止），只留作 fallback。
+   */
+  async function eventsSince(session, from) {
+    const at = Math.max(0, from)
     try {
-      const slice = session?.snapshotEvents?.(Math.max(0, from)) ?? []
+      const slice = typeof session?.readEvents === 'function'
+        ? await session.readEvents(at)
+        : session?.snapshotEvents?.(at) ?? []
       return Array.isArray(slice) ? slice : []
     } catch (error) {
-      log('snapshotEvents failed', String(error?.message ?? error))
+      log('session read failed', String(error?.message ?? error))
       return []
     }
   }
@@ -556,14 +563,14 @@ export function apply(ctx, config) {
   }
 
   /** 末条事件：有 seq 时只切一条，没有 seq 的实现才读一次全量（仅用于启动扫描）。 */
-  function lastEventOf(session) {
+  async function lastEventOf(session) {
     const total = totalOf(session)
     if (total === null) {
-      const all = eventsSince(session, 0)
+      const all = await eventsSince(session, 0)
       return all.length === 0 ? null : all[all.length - 1]
     }
     if (total <= 0) return null
-    const slice = eventsSince(session, total - 1)
+    const slice = await eventsSince(session, total - 1)
     return slice.length === 0 ? null : slice[0]
   }
 
@@ -584,94 +591,108 @@ export function apply(ctx, config) {
     return { started, ended }
   }
 
-  function pollOnce() {
-    if (disposed) return
-    const sessions = listSessions()
-    if (sessions.length === 0 && lastSeen.size === 0) return
-    const live = new Set()
-    if (cfg.debug && debugLeft > 0) {
-      debugLeft--
-      try {
-        log('poll-dbg', JSON.stringify(sessions.map((s) => ({
-          id: s?.id,
-          seq: typeof s?.seq,
-          depth: s?.header?.delegationDepth,
-          cwd: s?.header?.cwd,
-        }))))
-      } catch (error) {
-        log('poll-dbg failed', String(error?.message ?? error))
+  let pollBusy = false
+  async function pollOnce() {
+    if (disposed || pollBusy) return
+    pollBusy = true
+    try {
+      const sessions = listSessions()
+      if (sessions.length === 0 && lastSeen.size === 0) return
+      const live = new Set()
+      if (cfg.debug && debugLeft > 0) {
+        debugLeft--
+        try {
+          log('poll-dbg', JSON.stringify(sessions.map((s) => ({
+            id: s?.id,
+            seq: typeof s?.seq,
+            depth: s?.header?.delegationDepth,
+            cwd: s?.header?.cwd,
+          }))))
+        } catch (error) {
+          log('poll-dbg failed', String(error?.message ?? error))
+        }
       }
-    }
-    for (const session of sessions) {
-      if (!session || typeof session.id !== 'string') continue
-      const id = session.id
-      // 委托会话不参与，但也要算「还在」，否则它的 lastSeen 会被当成过期清掉
-      live.add(id)
-      if (isDelegated(session)) {
-        lastSeen.delete(id)
-        continue
-      }
-      const prev = lastSeen.get(id)
-      if (prev === undefined) {
-        // 首见会话：只建基线。有 seq 就直接用它（O(1)），没有 seq 的实现这里读一次长度；
-        // 基线之后每 tick 只取新增那一段，不再整份拷贝。
-        const total = totalOf(session) ?? eventsSince(session, 0).length
-        // 新会话的第一轮往往整段发生在两次轮询之间：末条正好是轮边界时按一次活动处理 ——
-        // 旧实现无条件 continue，把新会话的第一轮永久吞掉。
-        const type = total > 0 ? String(lastEventOf(session)?.type ?? '') : ''
-        lastSeen.set(id, { count: total, type })
-        if (type === 'turn/start') {
+      for (const session of sessions) {
+        if (disposed) return
+        if (!session || typeof session.id !== 'string') continue
+        const id = session.id
+        // 委托会话不参与，但也要算「还在」，否则它的 lastSeen 会被当成过期清掉
+        live.add(id)
+        if (isDelegated(session)) {
+          lastSeen.delete(id)
+          continue
+        }
+        const prev = lastSeen.get(id)
+        if (prev === undefined) {
+          // 首见会话：只建基线。有 seq 就直接用它（O(1)），没有 seq 的实现这里读一次长度；
+          // 基线之后每 tick 只取新增那一段，不再整份拷贝。
+          const total = totalOf(session) ?? (await eventsSince(session, 0)).length
+          // 新会话的第一轮往往整段发生在两次轮询之间：末条正好是轮边界时按一次活动处理 ——
+          // 旧实现无条件 continue，把新会话的第一轮永久吞掉。
+          const type = total > 0 ? String((await lastEventOf(session))?.type ?? '') : ''
+          if (disposed) return
+          lastSeen.set(id, { count: total, type })
+          if (type === 'turn/start') {
+            running.add(id)
+            if (cfg.pinOnTurnStart) schedulePin(session, 'poll:turn/start', 0)
+          } else if (type === 'turn/end') {
+            running.delete(id)
+            if (cfg.pinOnTurnEnd) schedulePin(session, 'poll:turn/end', cfg.settleMs)
+          }
+          continue
+        }
+        const total = totalOf(session)
+        if (total !== null) {
+          if (total === prev.count) continue
+          if (total < prev.count) {
+            // 日志被截断 / 会话被替换：重建基线，不要拿旧游标继续切
+            lastSeen.set(id, { count: total, type: '' })
+            continue
+          }
+        }
+        // 只取新增那一段：中间事件（step/start、tool/call…）都在里面，但不参与判定 ——
+        // 只认一轮的开始与结束，否则多任务并行时工作区会在几个位置之间疯狂翻动。
+        const fresh = await eventsSince(session, prev.count)
+        if (disposed) return
+        if (fresh.length === 0) {
+          if (total !== null) lastSeen.set(id, { count: total, type: prev.type })
+          continue
+        }
+        const edge = foldEdge(fresh)
+        const mark = fresh[fresh.length - 1]
+        lastSeen.set(id, {
+          count: prev.count + fresh.length,
+          type: String(mark?.type ?? prev.type),
+        })
+        if (edge.started) {
           running.add(id)
           if (cfg.pinOnTurnStart) schedulePin(session, 'poll:turn/start', 0)
-        } else if (type === 'turn/end') {
+          continue
+        }
+        if (edge.ended) {
           running.delete(id)
           if (cfg.pinOnTurnEnd) schedulePin(session, 'poll:turn/end', cfg.settleMs)
         }
-        continue
       }
-      const total = totalOf(session)
-      if (total !== null) {
-        if (total === prev.count) continue
-        if (total < prev.count) {
-          // 日志被截断 / 会话被替换：重建基线，不要拿旧游标继续切
-          lastSeen.set(id, { count: total, type: '' })
-          continue
-        }
+      // 会话结束 / 被关闭后 lastSeen 只增不减会持续泄漏，每轮按当前存活集清理。
+      for (const id of [...lastSeen.keys()]) {
+        if (!live.has(id)) lastSeen.delete(id)
       }
-      // 只取新增那一段：中间事件（step/start、tool/call…）都在里面，但不参与判定 ——
-      // 只认一轮的开始与结束，否则多任务并行时工作区会在几个位置之间疯狂翻动。
-      const fresh = eventsSince(session, prev.count)
-      if (fresh.length === 0) {
-        if (total !== null) lastSeen.set(id, { count: total, type: prev.type })
-        continue
-      }
-      const edge = foldEdge(fresh)
-      const mark = fresh[fresh.length - 1]
-      lastSeen.set(id, {
-        count: prev.count + fresh.length,
-        type: String(mark?.type ?? prev.type),
-      })
-      if (edge.started) {
-        running.add(id)
-        if (cfg.pinOnTurnStart) schedulePin(session, 'poll:turn/start', 0)
-        continue
-      }
-      if (edge.ended) {
-        running.delete(id)
-        if (cfg.pinOnTurnEnd) schedulePin(session, 'poll:turn/end', cfg.settleMs)
-      }
+    } finally {
+      pollBusy = false
     }
-    // 会话结束 / 被关闭后 lastSeen 只增不减会持续泄漏，每轮按当前存活集清理。
-    for (const id of [...lastSeen.keys()]) {
-      if (!live.has(id)) lastSeen.delete(id)
-    }
+  }
+
+  function runPoll() {
+    void pollOnce().catch((error) => log('poll failed', String(error?.message ?? error)))
   }
 
   function startPolling() {
     if (pollTimer !== null || disposed) return
-    // 建基线：第一轮只记录（末条是轮边界的首见会话除外），避免启动瞬间把所有工作区轮着顶一遍
-    pollOnce()
-    pollTimer = setInterval(pollOnce, POLL_MS)
+    // 建基线：第一轮只记录（末条是轮边界的首见会话除外），避免启动瞬间把所有工作区轮着顶一遍。
+    // readEvents 是异步的；pollBusy 防止慢读与下一 tick 重叠。
+    runPoll()
+    pollTimer = setInterval(runPoll, POLL_MS)
     pollTimer.unref?.()
     log('polling every', String(POLL_MS) + 'ms')
   }
@@ -683,7 +704,7 @@ export function apply(ctx, config) {
     const delays = cfg.startupScanDelaysMs.length > 0 ? cfg.startupScanDelaysMs : DEFAULTS.startupScanDelaysMs
     let attempt = 0
 
-    const run = () => {
+    const run = async () => {
       startupTimer = null
       if (disposed) return
       attempt++
@@ -697,13 +718,15 @@ export function apply(ctx, config) {
         const workspaceId = workspaceOf(session)
         if (workspaceId === null) continue
         // 事件封包里没有 at 字段（合法键只有 type/seq/time/data/...），时间戳是 time（毫秒）。
-        candidates.push({ workspaceId, at: timeOf(lastEventOf(session)) })
+        const lastEvent = await lastEventOf(session)
+        if (disposed) return
+        candidates.push({ workspaceId, at: timeOf(lastEvent) })
       }
       if (candidates.length === 0) {
         if (attempt < total) {
           log('startup', 'attempt ' + String(attempt) + '/' + String(total),
             sessions.length === 0 ? '没有活动会话，' + String(delays[attempt]) + 'ms 后重试' : '没有可归属的活动会话，' + String(delays[attempt]) + 'ms 后重试')
-          startupTimer = setTimeout(run, delays[attempt])
+          startupTimer = setTimeout(() => { void run() }, delays[attempt])
           startupTimer.unref?.()
           return
         }
@@ -726,7 +749,7 @@ export function apply(ctx, config) {
       void pinNow(top.workspaceId, 'startup')
     }
 
-    startupTimer = setTimeout(run, delays[0])
+    startupTimer = setTimeout(() => { void run() }, delays[0])
     startupTimer.unref?.()
   }
 

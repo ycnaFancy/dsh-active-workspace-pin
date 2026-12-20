@@ -2,6 +2,14 @@
 
 让 DeepSeek Harness 自动把正在进行的工作区排在侧栏最前面。一轮开始、一轮结束、宿主刚启动或最近会话被扫描到时都会更新顺序，其它工作区的相对次序保持不变。
 
+## 当前内核兼容性
+
+- 已验证内核：`@deepseek-ai/dsh` **0.3.0-rc.4**（安装目录内 `cordis` 4.2.1）。
+- `package.json` 声明 `engines.dsh: "^0.3.0-rc.4"`：接受 `0.3.0-rc.4` 及以上的 `0.3.x`，拒绝更早的预发布和 `0.4.x`（含 `0.4.0-rc.*`，因为 0.x 的 caret 上界是 `<0.4.0-0`）。宿主 `dsh-app-boot` 的 `evaluatePluginCompatibility` 读取该字段。
+- 会话事件仍通过 Cordis `session/event` 的全局监听收取。轮询与启动扫描改用当前的内核 API `session.readEvents(from)`（异步，返回 Promise）；仅在旧内核没有 `readEvents` 时回退到同步的 `snapshotEvents(from)`，新内核上不再调用已废弃的同步接口。
+- 委托/子代理会话按当前 `SessionHeader.delegationDepth` 顶层字段识别并跳过；`origin` 与 `parentSession` 仍由内核写入。
+- 置顶仍只调用 `workspaceRegistry.list()` 与 `workspaceRegistry.insertBefore(id, beforeId)`，写入失败会记日志并返回失败，不会更新本地镜像。
+
 ## 功能
 
 - 一轮开始时立即置顶；一轮结束时延迟置顶，避免频繁移动。
@@ -38,21 +46,45 @@
 - 加载标记：`<DSH_HOME>/logs/active-workspace-pin-loaded.json`。
 - 模块加载、配置读取与事件注册是三件独立的事；排障时先看加载标记，再看日志中的 `config-invalid` 与 `session/event`。
 - 事件监听需要全局模式，普通监听收不到宿主广播的会话事件。
+- 当前内核上正常日志会出现 `subscribed via ctx.on`，随后是 `pin <workspace> (bus:turn/start|bus:turn/end|poll:...)` 或 `skip ...`；若出现 `session read failed`，说明该会话的 `readEvents` 抛错，插件会跳过这一轮并在下一轮重试。
+
+## 测试
+
+单元测试全部使用 mock 会话，不依赖宿主安装：
+
+```bash
+npm test
+```
+
+等价于 `node --test test/*.test.mjs`，覆盖轮询增量读取、异步 `readEvents`（禁止调用 `snapshotEvents`）、委托会话跳过、并发冷却、日志轮转、配置校验、旧实例 disposer 等。
+
+针对当前内核的真实契约与集成检查是独立脚本，不属于默认 `npm test`：
+
+```bash
+npm run test:kernel -- "D:/Agent/DeepSeek Harness/resources/app/dsh/node_modules"
+# 或直接指定：
+node test/kernel-contract.mjs "D:/Agent/DeepSeek Harness/resources/app/dsh/node_modules"
+# 也可设 DSH_KERNEL_DIR 指向同一 node_modules 目录
+```
+
+脚本从给定目录加载真实 `dsh-app-boot`、`cordis`、`dsh-session-store`、`dsh-session`、`dsh-session-data`、`dsh-workspace`：用宿主自己的 `evaluatePluginCompatibility` 校验 `engines.dsh`，解析并组合 `cordis.patch.yml`，检查导出契约，再用真实 Cordis 上下文、真实 `SessionStore` 与真实 `Session` 跑一轮“预存会话启动扫描 + 真实事件总线置顶 + 委托会话跳过 + Fiber 释放后不再写入”。`SessionStore` 的持久化依赖在脚本里用最小语义替身 `workspaceRegistry.list()/insertBefore()` 代替，以验证插件对注册表的调用顺序。不会读写安装目录或真实用户数据，临时 `DSH_HOME` 在 `finally` 中清理。
 
 ## 目录结构
 
 ```text
 dsh-active-workspace-pin/
-├─ host/index.js      插件主体
-├─ cordis.patch.yml   配置
-├─ test/              测试脚本
+├─ host/index.js            插件主体
+├─ cordis.patch.yml         配置
+├─ test/
+│  ├─ bugs.test.mjs         单元测试
+│  └─ kernel-contract.mjs   真实内核契约/集成检查（手动运行）
 ├─ package.json
 └─ README.md
 ```
 
 ## 安装
 
-按 DSH 插件常规方式把目录加入 desktop profile 的本地依赖并列入 bundle，重启宿主即可生效。
+按 DSH 插件常规方式把目录加入 desktop profile 的本地依赖并列入 bundle，重启宿主即可生效。升级后请确认 profile 引用的副本与本目录版本一致。
 
 ## 许可
 

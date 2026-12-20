@@ -1,6 +1,6 @@
 {
   "name": "dsh-active-workspace-pin",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "把正在进行的工作区自动置顶：一轮开始、一轮跑完、或刚重启时，其所在工作区排到侧栏最前面",
   "keywords": [
     "dsh",
@@ -24,7 +24,11 @@
     "package.json"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:kernel": "node test/kernel-contract.mjs"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
   },
   "dsh": {
     "bundle": {

@@ -543,3 +543,98 @@ test('B18 logging stays observable: sync append plus a line per branch', async (
     assert.ok(src.includes("log('" + b + "'"), 'logs on ' + b)
   }
 })
+
+// ── B19: 轮询走当前内核的异步 readEvents，不再调用已弃用的 snapshotEvents ──
+test('B19 poll consumes async readEvents and never calls deprecated snapshotEvents', async () => {
+  const home = makeHome()
+  const entities = makeEntities([
+    { id: 'wz', path: '/ws/wz', sessionIds: ['sz'] },
+    { id: 'wa', path: '/ws/wa', sessionIds: ['sa'] },
+  ])
+  const events = [{ seq: 0, type: 'turn/start', time: 1, data: {} }]
+  const reads = []
+  let snapshotCalls = 0
+  const sa = {
+    id: 'sa',
+    header: { cwd: '/ws/wa' },
+    get seq() { return events.length },
+    async readEvents(from = 0) {
+      reads.push(from)
+      await Promise.resolve()
+      return events.slice(from)
+    },
+    snapshotEvents() {
+      snapshotCalls++
+      throw new Error('deprecated snapshotEvents must not be called when readEvents exists')
+    },
+  }
+  const live = [sa]
+  const { ctx, writes } = makeCtx({ entities, sessions: live })
+  ctx.get = (n) => (n === 'sessions' ? { list: () => live.slice() } : undefined)
+  const mod = await loadPlugin(home)
+  mod.apply(ctx, {
+    pinOnStartup: false, pollFallback: true, pollMs: 200, settleMs: 0,
+    cooldownMs: 0, sameWorkspaceCooldownMs: 0,
+  })
+  await sleep(80)
+  assert.equal(snapshotCalls, 0, 'deprecated sync API is never touched')
+  assert.ok(reads.includes(0), 'first-seen turn/start is read through readEvents')
+  assert.equal(writes.length, 1, 'the pending turn pins its workspace')
+  assert.deepEqual(entities.map((e) => e.id), ['wa', 'wz'])
+  // 把顺序还原，再追加一段带中间事件的 turn：轮询必须从游标增量读并识别 turn/end。
+  const [wa, wz] = entities
+  entities.splice(0, entities.length, wz, wa)
+  events.push(
+    { seq: 1, type: 'step/start', time: 2, data: {} },
+    { seq: 2, type: 'turn/end', time: 3, data: {} },
+  )
+  await sleep(350)
+  assert.equal(snapshotCalls, 0, 'incremental poll also uses readEvents')
+  assert.ok(reads.includes(1), 'the next read starts at the previous cursor')
+  assert.equal(writes.length, 2, 'turn/end inside the async batch pins again')
+  assert.deepEqual(entities.map((e) => e.id), ['wa', 'wz'])
+  assert.equal(globalThis.__dshActiveWorkspacePin.running().length, 0, 'turn/end clears running')
+  globalThis.__dshActiveWorkspacePin.cleanup()
+})
+
+// ── B20: 当前内核把 delegationDepth 放在 header 顶层，子代理会话不参与置顶 ──
+test('B20 delegated header (origin/parentSession/delegationDepth) is skipped by bus, poll and startup', async () => {
+  const home = makeHome()
+  const entities = makeEntities([
+    { id: 'wz', path: '/ws/wz', sessionIds: ['sz'] },
+    { id: 'wa', path: '/ws/wa', sessionIds: ['sa'] },
+  ])
+  const delegated = makeSession('sc', '/ws/wa', [
+    { seq: 0, type: 'turn/start', time: 1, data: {} },
+    { seq: 1, type: 'turn/end', time: 2, data: {} },
+  ], { origin: 'subagent', parentSession: 'sp', delegationDepth: 1 })
+  const { ctx, writes, bus } = makeCtx({ entities, sessions: [delegated] })
+  ctx.get = (n) => (n === 'sessions' ? { list: () => [delegated] } : undefined)
+  const mod = await loadPlugin(home)
+  mod.apply(ctx, {
+    pinOnStartup: true, pollFallback: true, pollMs: 200, settleMs: 0,
+    startupScanDelaysMs: [30], cooldownMs: 0, sameWorkspaceCooldownMs: 0,
+  })
+  const handler = bus.find((entry) => entry.name === 'session/event')
+  assert.ok(handler, 'real bus subscription was registered')
+  handler.fn(delegated, { type: 'turn/start', seq: 0, time: 1 })
+  handler.fn(delegated, { type: 'turn/end', seq: 1, time: 2 })
+  await sleep(300)
+  assert.equal(writes.length, 0, 'no pin from bus, poll or startup')
+  assert.equal(globalThis.__dshActiveWorkspacePin.running().length, 0, 'running never tracks a delegated turn')
+  assert.deepEqual(entities.map((e) => e.id), ['wz', 'wa'])
+  globalThis.__dshActiveWorkspacePin.cleanup()
+})
+
+// ── B21: 包声明当前内核兼容范围，文档与脚本同步 ──────────────────────
+test('B21 package declares the verified DSH kernel range and README documents it', async () => {
+  const pkg = JSON.parse(fs.readFileSync(PKG, 'utf8'))
+  assert.equal(pkg.engines?.dsh, '^0.3.0-rc.4', 'app-boot checks engines.dsh alone')
+  assert.equal(pkg.scripts?.['test:kernel'], 'node test/kernel-contract.mjs')
+  assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
+  assert.ok(pkg.files.includes('host') && pkg.files.includes('cordis.patch.yml'))
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8')
+  assert.match(readme, /0\.3\.0-rc\.4/, 'README names the kernel version this release was verified on')
+  assert.match(readme, /engines\.dsh/, 'README explains the compatibility range')
+  assert.match(readme, /readEvents/, 'README records the session read API used by polling')
+})
