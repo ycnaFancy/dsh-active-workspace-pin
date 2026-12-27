@@ -41,10 +41,10 @@ console.log('kernel', runtimeVersion, 'cordis', JSON.parse(fs.readFileSync(path.
 //    on its runtime version, and the range must stop before the next minor line.
 assert.equal(kernel.boot.getDshRuntimeVersion(), runtimeVersion, 'app-boot reports the installed kernel version')
 assert.equal(kernel.boot.evaluatePluginCompatibility(manifest, {}, runtimeVersion), undefined, 'engines.dsh accepts the installed kernel')
-const future = kernel.boot.evaluatePluginCompatibility(manifest, {}, '0.4.0-rc.1')
-assert.ok(future, 'the declared range rejects 0.4 prereleases')
+const future = kernel.boot.evaluatePluginCompatibility(manifest, {}, '0.5.0-rc.1')
+assert.ok(future, 'the declared range rejects the next minor line')
 assert.deepEqual(future.requirements, { 'engines.dsh': manifest.engines.dsh })
-console.log('PASS manifest.compatibility', runtimeVersion, 'accepted; 0.4.0-rc.1 rejected by', manifest.engines.dsh)
+console.log('PASS manifest.compatibility', runtimeVersion, 'accepted; 0.5.0-rc.1 rejected by', manifest.engines.dsh)
 
 // 2) Bundle patch: resolve the package's dsh.bundle.patch exactly as host boot does,
 //    parse it with app-boot's loader, and compose it into a loader entry.
@@ -62,12 +62,17 @@ console.log('PASS patch.compose id=' + entries[0].id, 'configKeys=' + Object.key
 // Public contracts this plugin calls on the real WorkspaceRegistry. The registry
 // instance itself needs storageDomain + sessionPersistence, so the integration
 // below injects a narrowly shaped double with the same list()/insertBefore()
-// signatures and DOM-insertBefore semantics.
+// signatures and DOM-insertBefore semantics. Since DSH 0.4.0 the workspace
+// storage domain is v3: the directory lives on the default environment, read
+// through registry.environments.mainDirectory(defaultEnvironmentId), and the
+// Workspace object no longer exposes a `path`.
 assert.equal(typeof kernel.workspace.WorkspaceRegistry.prototype.list, 'function')
 assert.equal(typeof kernel.workspace.WorkspaceRegistry.prototype.insertBefore, 'function')
+assert.equal(kernel.workspace.WorkspaceRegistry.prototype.path, undefined, 'Workspace has no path in v3')
 assert.equal(typeof kernel.sessionStore.Session.prototype.readEvents, 'function')
 assert.equal(typeof kernel.sessionStore.SessionStore.prototype.list, 'function')
-console.log('PASS kernel.exports WorkspaceRegistry.list/insertBefore Session.readEvents SessionStore.list')
+assert.equal(typeof kernel.workspace.WorkspaceRegistry.prototype.environments, 'undefined', 'environments is an instance field, not a prototype getter')
+console.log('PASS kernel.exports WorkspaceRegistry.list/insertBefore(environments.mainDirectory) Session.readEvents SessionStore.list')
 
 // 3) Real Cordis + real SessionStore + real Session objects. Only the workspace
 //    registry is a double (its writes are what the plugin drives).
@@ -89,11 +94,24 @@ try {
   assert.ok(Array.isArray(plugin.inject))
 
   const wsPath = (id) => path.join(os.tmpdir(), 'dsh-pin-contract-ws', id)
+  const envDirs = new Map([['env-wz', wsPath('wz')], ['env-wa', wsPath('wa')], ['env-wb', wsPath('wb')]])
   let order = ['wz', 'wa', 'wb']
   const writes = []
   const registry = {
+    environments: {
+      mainDirectory(envId) {
+        if (!envDirs.has(envId)) throw new Error("unknown environment '" + envId + "'")
+        return envDirs.get(envId)
+      },
+    },
     list() {
-      return order.map((id) => ({ id, path: wsPath(id), sessionIds: [] }))
+      // v3 projection: no path field; cwd fallback must go through environments.mainDirectory().
+      return order.map((id) => ({
+        id,
+        defaultEnvironmentId: 'env-' + id,
+        sessionIds: [],
+        accounts() { return false },
+      }))
     },
     async insertBefore(id, beforeId) {
       if (!order.includes(id)) throw new Error("cannot reorder unknown workspace '" + id + "'")

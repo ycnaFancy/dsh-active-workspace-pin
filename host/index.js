@@ -33,7 +33,7 @@ export const name = 'dsh-active-workspace-pin'
 
 export const inject = []
 
-export const VERSION = '0.3.1'
+export const VERSION = '0.4.0'
 
 /** 所有排障标记都写在这个目录（宿主日志只在崩溃时落盘，自己留痕才看得见）。 */
 function logsDir() {
@@ -337,7 +337,29 @@ export function apply(ctx, config) {
     }
   }
 
-  /** 会话属于哪个工作区：先按会话归属账，再退回 cwd 前缀匹配。 */
+  /**
+   * 工作区主目录。DSH 0.4.0 起 workspace 记录不再有 path：主目录移到了
+   * 默认 environment 的 resources[0]，经 registry.environments.mainDirectory() 读取。
+   * 旧内核没有 environments，则回退到 workspace.path。
+   */
+  function mainDirectoryOf(registry, ws) {
+    try {
+      const envs = registry?.environments
+      const envId = ws?.defaultEnvironmentId
+      if (envs && typeof envs.mainDirectory === 'function' && typeof envId === 'string' && envId !== '') {
+        const dir = envs.mainDirectory(envId)
+        if (typeof dir === 'string' && dir !== '') return dir
+      }
+    } catch (error) {
+      log('fail', 'environments.mainDirectory() 抛错:', String(error?.message ?? error))
+    }
+    try {
+      if (typeof ws?.path === 'string' && ws.path !== '') return ws.path
+    } catch {}
+    return null
+  }
+
+  /** 会话属于哪个工作区：先按会话归属账，再退回 cwd 前缀匹配（仅唯一命中时采用）。 */
   function workspaceOf(session) {
     const registry = resolveRegistry()
     if (registry === null || !session || typeof session.id !== 'string') return null
@@ -352,7 +374,9 @@ export function apply(ctx, config) {
     const sid = session.id
     for (const ws of list) {
       try {
-        if (ws.sessionIds.includes(sid)) return String(ws.id)
+        // accounts() 覆盖尚未进入索引的持久归属；旧内核没有它，退回 sessionIds。
+        const owns = typeof ws.accounts === 'function' ? ws.accounts(sid) : ws.sessionIds.includes(sid)
+        if (owns) return String(ws.id)
       } catch {}
     }
     const cwd = session.header?.cwd
@@ -361,19 +385,30 @@ export function apply(ctx, config) {
     const target = norm(cwd)
     let best = null
     let bestLen = -1
+    let ambiguous = false
     for (const ws of list) {
-      let wp
+      const wp = mainDirectoryOf(registry, ws)
+      if (wp === null) continue
+      let nwp
       try {
-        wp = norm(ws.path)
+        nwp = norm(wp)
       } catch {
         continue
       }
-      if (target === wp || target.startsWith(wp + path.sep)) {
-        if (wp.length > bestLen) {
+      if (target === nwp || target.startsWith(nwp + path.sep)) {
+        if (nwp.length > bestLen) {
           best = String(ws.id)
-          bestLen = wp.length
+          bestLen = nwp.length
+          ambiguous = false
+        } else if (nwp.length === bestLen) {
+          // 0.4.0 允许多个工作区共用同一目录：并列最长命中时无法唯一归属，宁可不置顶也不乱猜。
+          ambiguous = true
         }
       }
+    }
+    if (ambiguous) {
+      log('skip', sid, 'cwd 匹配到多个同深度的主目录，归属不唯一:', cwd)
+      return null
     }
     return best
   }

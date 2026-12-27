@@ -4,8 +4,9 @@
 
 ## 当前内核兼容性
 
-- 已验证内核：`@deepseek-ai/dsh` **0.3.0-rc.4**（安装目录内 `cordis` 4.2.1）。
-- `package.json` 声明 `engines.dsh: "^0.3.0-rc.4"`：接受 `0.3.0-rc.4` 及以上的 `0.3.x`，拒绝更早的预发布和 `0.4.x`（含 `0.4.0-rc.*`，因为 0.x 的 caret 上界是 `<0.4.0-0`）。宿主 `dsh-app-boot` 的 `evaluatePluginCompatibility` 读取该字段。
+- 已验证内核：`@deepseek-ai/dsh` **0.4.0-rc.1**（安装目录内 `cordis` 4.3.0）。
+- `package.json` 声明 `engines.dsh: "^0.4.0-rc.1"`：接受 `0.4.0-rc.1` 及以上的 `0.4.x`，拒绝更早的预发布和 `0.5.x`（0.x 的 caret 上界是 `<0.5.0-0`）。宿主 `dsh-app-boot` 的 `evaluatePluginCompatibility` 读取该字段。
+- 工作区存储域升级为 v3 后 `Workspace.path` 已移除：目录归属改读 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`，成员判定优先用 `workspace.accounts(sessionId)`；旧内核仍回退 `workspace.path` 与 `sessionIds`。多个工作区共用同一主目录时按 cwd 兜底会视为归属不唯一并跳过，避免误置顶。
 - 会话事件仍通过 Cordis `session/event` 的全局监听收取。轮询与启动扫描改用当前的内核 API `session.readEvents(from)`（异步，返回 Promise）；仅在旧内核没有 `readEvents` 时回退到同步的 `snapshotEvents(from)`，新内核上不再调用已废弃的同步接口。
 - 委托/子代理会话按当前 `SessionHeader.delegationDepth` 顶层字段识别并跳过；`origin` 与 `parentSession` 仍由内核写入。
 - 置顶仍只调用 `workspaceRegistry.list()` 与 `workspaceRegistry.insertBefore(id, beforeId)`，写入失败会记日志并返回失败，不会更新本地镜像。

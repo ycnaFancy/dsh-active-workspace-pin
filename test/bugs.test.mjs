@@ -30,7 +30,13 @@ function makeSession(id, cwd, events, header = {}) {
   }
 }
 function makeEntities(specs) {
-  return specs.map((s) => ({ id: s.id, path: s.path, sessionIds: s.sessionIds ?? [] }))
+  return specs.map((s) => ({
+    id: s.id,
+    path: s.path,
+    sessionIds: s.sessionIds ?? [],
+    ...(s.defaultEnvironmentId !== undefined ? { defaultEnvironmentId: s.defaultEnvironmentId } : {}),
+    ...(s.accounts ? { accounts: s.accounts } : {}),
+  }))
 }
 function makeCtx({ entities, sessions, failBus = false, failEventsOn = true }) {
   const writes = []
@@ -629,12 +635,66 @@ test('B20 delegated header (origin/parentSession/delegationDepth) is skipped by 
 // ── B21: 包声明当前内核兼容范围，文档与脚本同步 ──────────────────────
 test('B21 package declares the verified DSH kernel range and README documents it', async () => {
   const pkg = JSON.parse(fs.readFileSync(PKG, 'utf8'))
-  assert.equal(pkg.engines?.dsh, '^0.3.0-rc.4', 'app-boot checks engines.dsh alone')
+  assert.equal(pkg.engines?.dsh, '^0.4.0-rc.1', 'app-boot checks engines.dsh alone')
   assert.equal(pkg.scripts?.['test:kernel'], 'node test/kernel-contract.mjs')
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
   assert.ok(pkg.files.includes('host') && pkg.files.includes('cordis.patch.yml'))
   const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8')
-  assert.match(readme, /0\.3\.0-rc\.4/, 'README names the kernel version this release was verified on')
+  assert.match(readme, /0\.4\.0-rc\.1/, 'README names the kernel version this release was verified on')
   assert.match(readme, /engines\.dsh/, 'README explains the compatibility range')
   assert.match(readme, /readEvents/, 'README records the session read API used by polling')
+})
+
+// ── B22: 0.4.0 v3 存储域：无 workspace.path，经 environments.mainDirectory 解析主目录 ──
+test('B22 v3 workspaces resolve directory through registry.environments.mainDirectory', async () => {
+  const home = makeHome()
+  const dirs = new Map([['env-a', path.join(home, 'wa')], ['env-b', path.join(home, 'wb')]])
+  const entities = makeEntities([
+    { id: 'wz', path: undefined, sessionIds: [], defaultEnvironmentId: 'env-z' },
+    { id: 'wa', path: undefined, sessionIds: [], defaultEnvironmentId: 'env-a' },
+    { id: 'wb', path: undefined, sessionIds: [], defaultEnvironmentId: 'env-b' },
+  ])
+  const sA = makeSession('sa', path.join(home, 'wa'), [{ seq: 0, type: 'turn/start', time: 1 }])
+  const { ctx, writes } = makeCtx({ entities, sessions: [sA] })
+  ctx.workspaceRegistry.environments = {
+    mainDirectory(id) {
+      if (!dirs.has(id)) throw new Error("unknown environment '" + id + "'")
+      return dirs.get(id)
+    },
+  }
+  const mod = await loadPlugin(home)
+  mod.apply(ctx, { pinOnStartup: false, pollFallback: false, log: true })
+  const ok = await globalThis.__dshActiveWorkspacePin.pin('wa', 'manual')
+  assert.equal(ok, true, 'pin resolved by cwd via environments.mainDirectory')
+  assert.deepEqual(writes, [{ id: 'wa', beforeId: 'wz' }])
+  assert.deepEqual(entities.map((e) => e.id), ['wa', 'wz', 'wb'])
+  globalThis.__dshActiveWorkspacePin.cleanup()
+})
+
+// ── B23: v3 允许同目录多工作区：并列命中时按 cwd 兜底必须放弃而不是乱顶 ──
+test('B23 v3 ambiguous shared directory is not guessed by cwd fallback', async () => {
+  const home = makeHome()
+  const shared = path.join(home, 'shared')
+  const entities = makeEntities([
+    { id: 'wz', path: undefined, sessionIds: [], defaultEnvironmentId: 'env-z' },
+    { id: 'w1', path: undefined, sessionIds: [], defaultEnvironmentId: 'env-1' },
+    { id: 'w2', path: undefined, sessionIds: [], defaultEnvironmentId: 'env-2' },
+  ])
+  const s = makeSession('s1', path.join(shared, 'sub'), [{ seq: 0, type: 'turn/start', time: 1 }])
+  const { ctx, writes, bus } = makeCtx({ entities, sessions: [s] })
+  ctx.workspaceRegistry.environments = {
+    mainDirectory(id) {
+      if (id === 'env-z') return path.join(home, 'wz')
+      return shared
+    },
+  }
+  const mod = await loadPlugin(home)
+  mod.apply(ctx, { pinOnStartup: false, pollFallback: false, log: true })
+  assert.equal(bus.length, 1, 'event listener attached')
+  bus[0].fn(s, { type: 'turn/start', seq: 0, time: 1 })
+  await sleep(60)
+  assert.equal(writes.length, 0, 'ambiguous cwd mapping must not guess a workspace')
+  assert.deepEqual(entities.map((e) => e.id), ['wz', 'w1', 'w2'])
+  assert.match(readLog(home), /归属不唯一/, 'the ambiguity is logged')
+  globalThis.__dshActiveWorkspacePin.cleanup()
 })
